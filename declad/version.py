@@ -1,3 +1,3 @@
 # will be overwritten by Makefile
 
-Version="development"
+Version="2.3.8"

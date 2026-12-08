@@ -10,14 +10,15 @@ class Scanner(PyThread, Logged):
     MetaSuffix = ".json"
     DefaultInterval = 300
 
-    def __init__(self, receiver, config):
-        PyThread.__init__(self, daemon=True, name="Scanner")
-        Logged.__init__(self, f"Scanner")
+    def __init__(self, receiver, config, name="scanner"):
+        PyThread.__init__(self, daemon=True, name=name)
+        Logged.__init__(self, name)
+        self.ScannerName = name
         self.Receiver = receiver
-        scan_config = config["scanner"]
+        scan_config = config[name]
         self.Interval = scan_config.get("interval", self.DefaultInterval)
         self.Server, self.Location = scan_config["server"], scan_config["location"]
-        self.XScanner = XRootDScanner(self.Server, scan_config)
+        self.XScanner = XRootDScanner(self.Server, scan_config, name=name)
         patterns = scan_config.get("filename_patterns") or scan_config.get("filename_pattern")
         if not patterns:
             raise ValueError("Filename patterns (filename_patterns) not found in the config file")
@@ -47,21 +48,34 @@ class Scanner(PyThread, Logged):
             self.debug("scanner returned %d file descriptors" % (len(files,)))
 
             out_files = {}
+            seen_json_files = set()
 
             for desc in files:
+                # Guard: Skip files ending with .json when evaluating as data files (prevents .json.json recursion)
+                if desc.Name.endswith(self.MetaSuffix):
+                    if any(fnmatch.fnmatch(desc.Name, pattern) for pattern in self.MetadataPatterns) and desc.Size > 0:
+                        seen_json_files.add(desc.Name)
+                        # Process as metadata inline
+                        data_name = desc.Name[:-len(self.MetaSuffix)]
+                        data_desc = data_files.get(data_name)
+                        if data_desc is not None:
+                            out_files[data_name] = data_desc
+                        else:
+                            metadata_files.add(data_name)
+                    # Skip all JSON files from data processing
+                    continue
+                
                 if any(fnmatch.fnmatch(desc.Name, pattern) for pattern in self.FilenamePatterns):
                     meta_name = desc.Name + self.MetaSuffix
                     if desc.Name in metadata_files:
                         out_files[desc.Name] = desc
                     else:
                         data_files[desc.Name] = desc
-                elif any(fnmatch.fnmatch(desc.Name, pattern) for pattern in self.MetadataPatterns) and desc.Size > 0:
-                    data_name = desc.Name[:-len(self.MetaSuffix)]
-                    data_desc = data_files.get(data_name)
-                    if data_desc is not None:
-                        out_files[data_name] = data_desc
-                    else:
-                        metadata_files.add(data_name)
+
+            # Guard: Warn about orphaned JSON files (not matching the metadata sidecar pattern)
+            for desc in files:
+                if desc.Name.endswith(self.MetaSuffix) and desc.Name not in seen_json_files:
+                    self.error(f"Orphaned JSON file skipped (doesn't match metadata sidecar pattern): {desc.Name}")
 
             self.log("found %d matching files" % (len(out_files),))
             
@@ -69,7 +83,7 @@ class Scanner(PyThread, Logged):
                 #self.debug("sending files:")
                 #for fn, desc in out_files.items():
                 #    self.debug(desc.Path, fn)
-                self.Receiver.add_files(out_files)
+                self.Receiver.add_files(out_files, scanner_name=self.ScannerName)
 
             if not self.Stop:
                 self.sleep(self.Interval)
